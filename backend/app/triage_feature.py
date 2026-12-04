@@ -4,14 +4,15 @@ Plus feature endpoints exposing cross-module business logic.
 
 from collections import Counter
 from contextlib import closing
-from math import log, sqrt
 import os
 from pathlib import Path
-import re
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
+
+from app import score_evidence
+from app.text_similarity import cosine, tfidf_vector, tokenize
 
 router = APIRouter(prefix="/api/triage", tags=["反馈分拣"])
 
@@ -70,35 +71,20 @@ def _connect():
 
 
 def _tokens(text):
-    chunks = re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower())
-    return Counter(
-        token
-        for chunk in chunks
-        for token in (
-            [chunk]
-            if chunk.isascii() or len(chunk) == 1
-            else [chunk[i : i + 2] for i in range(len(chunk) - 1)]
-        )
-    )
+    """保留旧入口名；分词实现已收拢到 app.text_similarity.tokenize。"""
+    return tokenize(text)
 
 
 def _classify(text, examples):
-    documents = [_tokens(sample) for _, sample in examples]
+    documents = [tokenize(sample) for _, sample in examples]
     frequency = Counter(term for doc in documents for term in doc)
+    doc_count = len(documents)
 
-    def vector(counts):
-        return {
-            t: (1 + log(n)) * (1 + log((1 + len(documents)) / (1 + frequency[t])))
-            for t, n in counts.items()
-        }
-
-    query = vector(_tokens(text))
-    query_norm = sqrt(sum(v * v for v in query.values()))
+    query = tfidf_vector(tokenize(text), doc_count, frequency)
     scores = {}
     for (label, sample), doc in zip(examples, documents):
-        vec = vector(doc)
-        denom = query_norm * sqrt(sum(v * v for v in vec.values()))
-        sim = sum(v * vec.get(t, 0) for t, v in query.items()) / denom if denom else 0
+        vec = tfidf_vector(doc, doc_count, frequency)
+        sim = cosine(query, vec)
         if label not in scores or sim > scores[label][0]:
             scores[label] = (sim, sample)
     ranked = sorted(scores, key=lambda label: scores[label][0], reverse=True)
@@ -109,31 +95,68 @@ def _classify(text, examples):
     return (best if certain else None, round(score, 4), sample if score else None)
 
 
+def _corpus_parts(reviewed_rows):
+    """基础样本 + 复核回流样本拼成分类语料（复核确认参与后续预测的既有口径）。"""
+    base = [(k, s) for k, samples in SAMPLES.items() for s in samples]
+    corpus = {sample: label for label, sample in base}
+    for row in reviewed_rows:
+        corpus[row["text"]] = row["reviewed"]
+    return base, [(k, s) for s, k in corpus.items()]
+
+
+def replay_predict(text, reviewed_rows):
+    """按取证快照中的复核回流样本复算首页预测，不读取现网反馈表。"""
+    _, examples = _corpus_parts(reviewed_rows)
+    return _classify(text, examples)
+
+
 @router.post("/predict")
 def predict(item: Input):
     text = item.text.strip()
     if len(text) < 2:
         raise HTTPException(422, "请至少输入两个字符")
     with closing(_connect()) as db, db:
-        base = [(k, s) for k, samples in SAMPLES.items() for s in samples]
-        corpus = {sample: label for label, sample in base}
-        for row in db.execute(
-            "SELECT text,reviewed FROM feedback WHERE reviewed IS NOT NULL ORDER BY id"
-        ):
-            corpus[row["text"]] = row["reviewed"]
-        label, score, source = _classify(text, [(k, s) for s, k in corpus.items()])
+        reviewed_rows = [
+            dict(r)
+            for r in db.execute(
+                "SELECT id,text,reviewed FROM feedback WHERE reviewed IS NOT NULL ORDER BY id"
+            )
+        ]
+        base, examples = _corpus_parts(reviewed_rows)
+        label, score, source = _classify(text, examples)
         cursor = db.execute(
             "INSERT INTO feedback(text,suggested,score,example) VALUES(?,?,?,?)",
             (text, label, score, source),
         )
-        return dict(
-            id=cursor.lastrowid,
-            text=text,
-            suggested=label,
-            score=score,
-            example=source,
-            reviewed=None,
-        )
+        feedback_id = cursor.lastrowid
+    # 评分取证：冻结本次语料范围（基础样本 + 复核回流样本）与得分，
+    # 之后桌面复核确认只影响后续预测，不回写本条记录。
+    evidence = score_evidence.record(
+        "triage_predict",
+        text,
+        {
+            "feedback_id": feedback_id,
+            "suggested": label,
+            "score": score,
+            "example": source,
+        },
+        {
+            "来源": "首页意图预测",
+            "基础样本数": len(base),
+            "复核回流样本": reviewed_rows,
+            "样本总数": len(examples),
+        },
+    )
+    return dict(
+        id=feedback_id,
+        text=text,
+        suggested=label,
+        score=score,
+        example=source,
+        reviewed=None,
+        evidence=evidence["取证编号"],
+        样本范围=f"基础样本{len(base)}条+复核回流{len(reviewed_rows)}条",
+    )
 
 
 @router.get("/recent")

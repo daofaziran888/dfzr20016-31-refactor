@@ -2,39 +2,26 @@
 from __future__ import annotations
 
 from collections import Counter
-from math import log, sqrt
-import re
 from typing import Any
 
 from app.services.base import BaseModuleService
 from app.store import store
+from app.text_similarity import cosine as _shared_cosine
+from app.text_similarity import tfidf_vector as _shared_tfidf_vector
+from app.text_similarity import tokenize as _shared_tokenize
 
 
 def _tokenize(text: str) -> Counter:
     """中文按 bigram 切词，英文按单词切词。"""
-    chunks = re.findall(r"[\u3400-\u9fff]+|[a-z0-9]+", text.lower())
-    tokens: Counter = Counter()
-    for chunk in chunks:
-        if chunk.isascii() or len(chunk) == 1:
-            tokens[chunk] += 1
-        else:
-            for i in range(len(chunk) - 1):
-                tokens[chunk[i : i + 2]] += 1
-    return tokens
+    return _shared_tokenize(text)
 
 
 def _tfidf_vector(counts: Counter, doc_count: int, freq: Counter) -> dict[str, float]:
-    return {
-        t: (1 + log(n)) * (1 + log((1 + doc_count) / (1 + freq[t])))
-        for t, n in counts.items()
-    }
+    return _shared_tfidf_vector(counts, doc_count, freq)
 
 
 def _cosine_sim(a: dict[str, float], b: dict[str, float]) -> float:
-    dot = sum(v * b.get(t, 0) for t, v in a.items())
-    na = sqrt(sum(v * v for v in a.values()))
-    nb = sqrt(sum(v * v for v in b.values()))
-    return dot / (na * nb) if na and nb else 0.0
+    return _shared_cosine(a, b)
 
 
 def _get_threshold(param_name: str, default: float) -> float:

@@ -8,6 +8,9 @@ function select(item) {
   $("example").textContent = item.example
     ? `相近样本：${item.example}`
     : "没有相同的文本特征";
+  $("evidence").textContent = item.evidence
+    ? `评分取证 ${item.evidence} · 样本范围：${item.样本范围}（与工作台相似案例分数口径不同）`
+    : "";
   $("label").value = item.reviewed || item.suggested || "";
 }
 async function refresh() {

@@ -11,13 +11,17 @@
 .
 ├── frontend/                 Vue 3 + Vite + TypeScript 前端
 │   ├── src/views/WorkbenchView.vue|tsx  全部模块共享工作台
+│   ├── src/components/SimilarCaseMatch.vue  相似案例匹配取证面板（仅相似案例模块展示）
 │   ├── src/data/modules.ts              18个业务模块配置
 │   ├── src/api/              统一请求封装
 │   └── vite.config.ts        dev server 配置（open: false）
 ├── backend/                  FastAPI（Python） 后端
 │   ├── app/routers/resource.py  通用查询/导出/登记/动作接口
+│   ├── app/routers/evidence.py  评分取证接口（匹配取证/登记复核/复算核查）
 │   ├── app/services/<key>.py    每个模块独立领域逻辑
 │   ├── app/services/base.py     共享服务骨架
+│   ├── app/text_similarity.py   中文分词与 TF-IDF 相似计算共享实现
+│   ├── app/score_evidence.py    评分取证记录（只增不改，可复算核查）
 │   └── app/store.py          内存数据仓库与示例数据
 ├── .gitignore
 └── docker-compose.yml
@@ -79,3 +83,23 @@ npm run dev
 ## 工作台使用
 
 分类器在本机用带标签的反馈样本构建 TF-IDF 向量，按余弦相似度寻找邻近样本。样本不足或类别分数接近时转人工复核，复核记录会进入后续预测。无需模型密钥。
+
+## 评分取证
+
+中文分词（中文双字 bigram、数字与英文小写单词）与 TF-IDF 余弦相似计算统一收拢在
+`backend/app/text_similarity.py`，相似案例匹配、分拣台首页、意图预测三处共用；
+各入口的样本集合、阈值与无命中处理保持既有口径不变。
+
+两个评分入口在评分当时各自留存评分取证记录（`EVID-0001` 起，只增不改）：
+
+- 首页意图预测（`/api/triage/predict`）：冻结基础样本与复核回流样本范围及得分；
+- 工作台相似案例（`POST /api/feature/similar-case-match`）：冻结已确认咨询记录与
+  已确认历史案例的候选范围及每条候选的相似度分值。
+
+客服在相似案例查询结果中勾选两份证据，经 `POST /api/feature/review-from-evidence`
+登记历史误判调查（人工复核），取得调查受理编号（`HUMA-xxxx`），原相似度分值随备注留存；
+之后在人工复核模块执行提交复核。提交前系统按取证记录核对：取证缺失、用首页模型分数
+冒充旧案例分数、或混入后来重查的候选，都会提示原因和可办范围。受理后撤回的案例仍可
+作为历史调查材料；撤回后新查询不再把它列为有效候选。任何取证都可经
+`POST /api/feature/score-evidence/{取证编号}/verify` 按冻结的样本范围复算核查，
+桌面刚确认的样本与案例撤回都不影响旧取证的复算结果。
